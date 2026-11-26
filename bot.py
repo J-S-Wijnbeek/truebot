@@ -1,6 +1,9 @@
 """Vertaalbot voor Discord.
 
 Spiegelt berichten tussen taalkanalen en vertaalt ze met Claude.
+Laat nieuwe leden zich aanmelden met hun spelnaam; moderators geven daarna de rol.
+Zoekt nieuwe spelers op buit en eventscores (recruit.py) en houdt de buit en eventscores van de
+eigen alliantie bij (alliance.py).
 Zie README.md voor de installatie en de werking.
 """
 
@@ -19,7 +22,11 @@ from collections import defaultdict, deque
 import discord
 from anthropic import AsyncAnthropic
 from discord import app_commands
+from discord.ext import tasks
 from dotenv import load_dotenv
+
+import alliance
+import recruit
 
 log = logging.getLogger("vertaalbot")
 
@@ -33,6 +40,13 @@ DEFAULT_LANGUAGES = {
 }
 LOG_LEVELS = ("alles", "belangrijk", "uit")
 BUDGET_WARNINGS = (50, 80, 100)  # waarschuwing in het log bij deze percentages van het dagbudget
+CHOICE_PREFIX = "vertaalbot:keuze:"
+CHOICES = {"member": "Member", "ally": "Ally"}  # keuze bij het aanmelden en de naam van de rol
+APPLY_WELCOME = (
+    "Welcome {member}! To get access, post your in-game name in this channel (nothing else, just "
+    "the name), then pick Member or Ally with the buttons.\n"
+    "⚠️ It must be spelled exactly as it appears in-game (same capitalization, spaces, everything)."
+)
 
 SYSTEM_PROMPT = """You translate chat messages in a Discord server from {src} to {dst}.
 
@@ -120,6 +134,22 @@ def language_of_channel(config: dict, channel_id: int) -> str | None:
         if language.get("channel_id") == channel_id:
             return code
     return None
+
+
+def normalize_name(text: str) -> str:
+    """Spelnaam zonder spaties aan de randen en met één spatie tussen de woorden."""
+    return " ".join(text.split())
+
+
+def looks_like_name(name: str) -> bool:
+    """False voor gepraat, links en mentions in het aanmeldkanaal."""
+    if not name or len(name) > 32:
+        return False
+    if re.search(r"https?://|discord\.gg", name, flags=re.IGNORECASE):
+        return False
+    if re.search(r"<[@#]|@everyone|@here", name):
+        return False
+    return len(name.split(" ")) <= 5
 
 
 class RateLimiter:
@@ -214,6 +244,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS reactions (
                 origin_id INTEGER, channel_id INTEGER, user_id INTEGER, emoji TEXT, user_name TEXT,
                 PRIMARY KEY (origin_id, channel_id, user_id, emoji));
+            CREATE TABLE IF NOT EXISTS applications (
+                guild_id INTEGER, user_id INTEGER, name TEXT NOT NULL, choice TEXT,
+                PRIMARY KEY (guild_id, user_id));
+            CREATE TABLE IF NOT EXISTS event_scores (
+                event TEXT, player_id TEXT, fetched_at REAL, scores TEXT,
+                PRIMARY KEY (event, player_id));
+            CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, data TEXT NOT NULL);
             """
         )
         self.db.commit()
@@ -279,6 +316,8 @@ class Store:
             "SELECT origin_id FROM origins WHERE created_at < ?", (cutoff,))]
         for origin_id in old:
             self.delete_group(origin_id)
+        self.db.execute("DELETE FROM event_scores WHERE fetched_at < ?", (cutoff,))
+        self.db.commit()
 
     # Kosten ---------------------------------------------------------------
 
@@ -317,6 +356,52 @@ class Store:
         return self.db.execute(
             "SELECT * FROM reactions WHERE origin_id = ? ORDER BY rowid", (origin_id,)).fetchall()
 
+    # Aanmeldingen ---------------------------------------------------------
+
+    def set_application(self, guild_id, user_id, name, choice=None) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO applications VALUES (?, ?, ?, ?)", (guild_id, user_id, name, choice))
+        self.db.commit()
+
+    def application(self, guild_id, user_id):
+        return self.db.execute(
+            "SELECT * FROM applications WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()
+
+    def applications(self, guild_id):
+        return self.db.execute(
+            "SELECT * FROM applications WHERE guild_id = ? ORDER BY rowid", (guild_id,)).fetchall()
+
+    def delete_application(self, guild_id, user_id) -> None:
+        self.db.execute(
+            "DELETE FROM applications WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+        self.db.commit()
+
+    # Eventscores (recruit search) ------------------------------------------
+
+    def event_scores(self, event: str, player_id: str, max_age: float) -> list[int] | None:
+        """De onthouden scores van een speler, of None als ze ontbreken of ouder zijn dan `max_age` seconden."""
+        row = self.db.execute(
+            "SELECT scores FROM event_scores WHERE event = ? AND player_id = ? AND fetched_at > ?",
+            (event, player_id, time.time() - max_age)).fetchone()
+        return json.loads(row["scores"]) if row else None
+
+    def set_event_scores(self, event: str, player_id: str, scores: list[int]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO event_scores VALUES (?, ?, ?, ?)",
+            (event, player_id, time.time(), json.dumps(scores)))
+        self.db.commit()
+
+    # Overige toestand (buitchecks, eindscores) -----------------------------
+
+    def state(self, key: str, default=None):
+        row = self.db.execute("SELECT data FROM state WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["data"]) if row else default
+
+    def set_state(self, key: str, value) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO state (key, data) VALUES (?, ?)", (key, json.dumps(value)))
+        self.db.commit()
+
 
 # --------------------------------------------------------------------------
 # De bot
@@ -328,9 +413,14 @@ class Vertaalbot(discord.Client):
                  per_minute: int = 30, daily_budget: float = 1.0,
                  input_price: float = 0.10, output_price: float = 0.50, slowmode: int = 3,
                  max_concurrent: int = 5,
-                 preset_channels: dict[str, int] | None = None, preset_welcome: int | None = None):
+                 preset_channels: dict[str, int] | None = None, preset_welcome: int | None = None,
+                 verify_channel: int | None = None, visitor_role: int | None = None,
+                 member_role: int | None = None, ally_role: int | None = None,
+                 gge_server: str = "E4K_WORLD2", gge_api_key: str = "",
+                 alliance_settings: alliance.Settings | None = None):
         intents = discord.Intents.default()
         intents.message_content = True
+        intents.members = True  # nodig om nieuwe leden te verwelkomen in het aanmeldkanaal
         # Standaard pingt de bot niemand; alleen gespiegelde berichten krijgen een uitzondering.
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.store = store
@@ -348,6 +438,17 @@ class Vertaalbot(discord.Client):
         # Bestaande kanalen uit .env die /setup gebruikt in plaats van nieuwe aan te maken.
         self.preset_channels = preset_channels or {}
         self.preset_welcome = preset_welcome
+        # Aanmelden: het kanaal waar nieuwe leden hun spelnaam typen en de rollen die erbij horen.
+        self.verify_channel = verify_channel
+        self.visitor_role = visitor_role
+        self.choice_roles = {"member": member_role, "ally": ally_role}
+        self.cleaned = False  # oude servercommando's zijn opgeruimd
+        # Recruit search: de GGE-tracker client en per moderator de filters van het open paneel.
+        self.tracker = recruit.Tracker(gge_server, gge_api_key)
+        self.recruit_sessions: dict[int, dict] = {}
+        self.scan_lock = asyncio.Lock()
+        # Wekelijkse buitcheck en eventscores van de eigen alliantie.
+        self.alliance_settings = alliance_settings or alliance.Settings()
         self.tree = app_commands.CommandTree(self)
         self.contexts: dict[int, deque] = {}
         self.webhooks: dict[int, discord.Webhook] = {}
@@ -358,9 +459,48 @@ class Vertaalbot(discord.Client):
     async def setup_hook(self) -> None:
         self.store.prune()
         await self.tree.sync()
+        self.event_finals.change_interval(minutes=self.alliance_settings.poll_minutes)
+        for loop in (self.daily_scans, self.weekly_check, self.event_finals):
+            loop.start()
+
+    async def close(self) -> None:
+        for loop in (self.daily_scans, self.weekly_check, self.event_finals):
+            loop.cancel()
+        await self.tracker.close()
+        await super().close()
+
+    # Elke taak loopt los, zodat een lange recruit scan de buitcheck niet ophoudt.
+
+    @tasks.loop(minutes=1)
+    async def daily_scans(self) -> None:
+        """Kijkt elke minuut of een dagelijkse recruit scan aan de beurt is."""
+        await recruit.run_due_scans(self)
+
+    @tasks.loop(minutes=1)
+    async def weekly_check(self) -> None:
+        await alliance.weekly_check(self)
+
+    @tasks.loop(minutes=10)
+    async def event_finals(self) -> None:
+        try:
+            await alliance.event_finals(self)
+        except Exception:
+            log.exception("Eindscores controleren mislukt")  # alleen in de terminal; over 10 minuten opnieuw
+
+    @daily_scans.before_loop
+    @weekly_check.before_loop
+    @event_finals.before_loop
+    async def wait_for_guilds(self) -> None:
+        await self.wait_until_ready()
 
     async def on_ready(self) -> None:
         log.info("Ingelogd als %s in %d server(s)", self.user, len(self.guilds))
+        if not self.cleaned:
+            # De commando's van deze bot zijn globaal. Servercommando's zijn overblijfsels van de
+            # oude rollenbot en zouden anders dubbel in de lijst staan.
+            self.cleaned = True
+            for guild in self.guilds:
+                await self.tree.sync(guild=guild)
 
     # Logkanaal ------------------------------------------------------------
 
@@ -436,9 +576,9 @@ class Vertaalbot(discord.Client):
             result = await self.translate(text, src, dst, author, context)
             await self.report_budget(guild)
             return result
-        except Exception as error:  # API-fout, time-out, enz.
+        except Exception:  # API-fout, time-out, enz.
+            # Alleen in de terminal: werkt de API niet, dan zou elk bericht een foutmelding in Discord geven.
             log.exception("Vertalen mislukt")
-            await self.audit(guild, "⚠️ Vertalen mislukt", f"{type(error).__name__}: {error}", important=True)
             return text
 
     async def report_budget(self, guild: discord.Guild) -> None:
@@ -461,6 +601,14 @@ class Vertaalbot(discord.Client):
         if message.guild is None or message.author.bot or message.webhook_id:
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return
+        if message.channel.id == self.verify_channel:
+            await self.apply(message)
+            return
+        report_channels = {event.channel_id for event in self.alliance_settings.events}
+        report_channels.add(self.alliance_settings.resource_channel)
+        if message.channel.id in report_channels:
+            await self.keep_reports_only(message)
             return
         config = self.store.guild(message.guild.id)
         code = language_of_channel(config, message.channel.id)
@@ -727,6 +875,84 @@ class Vertaalbot(discord.Client):
                 except discord.HTTPException as error:
                     log.warning("Reactieregel bijwerken mislukt: %s", error)
 
+    # Aanmelden ------------------------------------------------------------
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        """Nieuw lid: krijgt de bezoekersrol en een uitleg in het aanmeldkanaal."""
+        channel = member.guild.get_channel(self.verify_channel or 0)
+        if channel is None:
+            return
+        role = member.guild.get_role(self.visitor_role or 0)
+        try:
+            if role is not None:
+                await member.add_roles(role, reason="Vertaalbot: nieuw lid")
+            await channel.send(APPLY_WELCOME.format(member=member.mention),
+                               allowed_mentions=discord.AllowedMentions(users=[member]))
+        except discord.HTTPException as error:
+            log.warning("Verwelkomen van %s mislukt: %s", member, error)
+
+    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
+        self.store.delete_application(payload.guild_id, payload.user.id)
+
+    async def keep_reports_only(self, message: discord.Message) -> None:
+        """Event- en buitkanalen zijn alleen voor de rapporten: berichten van leden gaan na 15 seconden weg."""
+        try:
+            hint = await message.reply(
+                f"{message.author.mention}, this channel is only for the event reports - "
+                "your message will be removed.", allowed_mentions=discord.AllowedMentions.none())
+            await hint.delete(delay=15)
+            await message.delete(delay=15)
+        except discord.HTTPException as error:
+            log.warning("Opruimen in eventkanaal mislukt: %s", error)
+
+    async def apply(self, message: discord.Message) -> None:
+        """Bericht in het aanmeldkanaal: de spelnaam vastleggen en om Member of Ally vragen."""
+        author = message.author
+        name = normalize_name(message.content)
+        if not looks_like_name(name):
+            # Geen naam: uitleggen waarom en beide berichten na 15 seconden opruimen.
+            hint = await message.reply(f"{author.mention}, post only your in-game name here - nothing else.")
+            await hint.delete(delay=15)
+            await message.delete(delay=15)
+            return
+
+        # Het Discord-ID komt uit het bericht zelf en kan dus niet verkeerd getypt of vervalst worden.
+        self.store.set_application(message.guild.id, author.id, name)
+        view = discord.ui.View(timeout=None)
+        for choice, label in CHOICES.items():
+            # Het ID van de aanvrager zit in de knop, zodat alleen hij zijn eigen vraag kan beantwoorden.
+            view.add_item(discord.ui.Button(
+                label=label, custom_id=f"{CHOICE_PREFIX}{choice}:{author.id}",
+                style=discord.ButtonStyle.primary if choice == "member" else discord.ButtonStyle.secondary))
+        await message.reply(
+            f"{author.mention}, registered as **{name}**. Are you joining as a Member or as an Ally?",
+            view=view, allowed_mentions=discord.AllowedMentions(users=[author]))
+
+    async def choose(self, interaction: discord.Interaction, choice: str, owner_id: int) -> None:
+        """Klik op Member of Ally onder een aanmelding."""
+        if interaction.user.id != owner_id:
+            await interaction.response.send_message(
+                "This is not your verification request - post your own in-game name to start one.",
+                ephemeral=True)
+            return
+        request = self.store.application(interaction.guild.id, owner_id)
+        if request is None:
+            await interaction.response.edit_message(
+                content="This request is no longer active. Post your in-game name again to start over.",
+                view=None)
+            return
+        self.store.set_application(interaction.guild.id, owner_id, request["name"], choice)
+        await interaction.response.edit_message(
+            content=(f"{interaction.user.mention}, registered as **{request['name']}** - requesting "
+                     f"**{CHOICES[choice]}**. A moderator still needs to approve you before you get access."),
+            view=None)
+
+        # Het kanaal opruimen zodra de aanvrager de bevestiging heeft gezien.
+        prompt = interaction.message
+        await prompt.delete(delay=30)
+        if prompt.reference and prompt.reference.message_id:
+            await prompt.channel.get_partial_message(prompt.reference.message_id).delete(delay=30)
+
     # Taal kiezen ----------------------------------------------------------
 
     def language_view(self, config: dict) -> discord.ui.View:
@@ -741,6 +967,14 @@ class Vertaalbot(discord.Client):
         if interaction.type is not discord.InteractionType.component or interaction.guild is None:
             return
         custom_id = (interaction.data or {}).get("custom_id", "")
+        if custom_id == recruit.OPEN_BUTTON:
+            await recruit.open_panel(self, interaction)
+            return
+        if custom_id.startswith(CHOICE_PREFIX):
+            choice, _, owner_id = custom_id[len(CHOICE_PREFIX):].partition(":")
+            if choice in CHOICES and owner_id.isdigit():
+                await self.choose(interaction, choice, int(owner_id))
+            return
         if not custom_id.startswith(BUTTON_PREFIX):
             return
         config = self.store.guild(interaction.guild.id)
@@ -885,25 +1119,26 @@ def register_commands(bot: Vertaalbot) -> None:
                       "Manage Webhooks, en sleep de rol van de bot naar boven.")
         await interaction.followup.send(result, ephemeral=True)
 
-    @tree.command(name="taal-toevoegen", description="Voegt een taal toe, bijvoorbeeld es Spaans 🇪🇸")
-    @app_commands.describe(code="Korte code, bijvoorbeeld es", naam="Naam van de taal", vlag="Vlag-emoji")
+    @tree.command(name="add-language", description="Add a language, for example es Spanish 🇪🇸")
+    @app_commands.describe(code="Short code, for example es", name="Name of the language", flag="Flag emoji")
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
-    async def add_language(interaction: discord.Interaction, code: str, naam: str, vlag: str):
+    async def add_language(interaction: discord.Interaction, code: str, name: str, flag: str):
         if not await is_admin(interaction):
             return
-        code, naam, vlag = code.strip().lower(), naam.strip(), vlag.strip()
+        code, name, flag = code.strip().lower(), name.strip(), flag.strip()
         config = bot.store.guild(interaction.guild.id)
-        if not re.fullmatch(r"[a-z]{2,8}", code) or not re.fullmatch(r"[\w \-]{2,30}", naam):
+        if not re.fullmatch(r"[a-z]{2,8}", code) or not re.fullmatch(r"[\w \-]{2,30}", name):
             await interaction.response.send_message(
-                "⚠️ Gebruik een code van 2 tot 8 letters en een naam van 2 tot 30 letters.", ephemeral=True)
+                "⚠️ Use a code of 2 to 8 letters and a name of 2 to 30 letters.", ephemeral=True)
             return
         if code in config["languages"] or len(config["languages"]) >= 25:
             await interaction.response.send_message(
-                "⚠️ Deze taal bestaat al, of het maximum van 25 talen is bereikt.", ephemeral=True)
+                "⚠️ This language already exists, or the maximum of 25 languages has been reached.",
+                ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        language = {"name": naam, "flag": vlag}
+        language = {"name": name, "flag": flag}
         config["languages"][code] = language
         try:
             await bot.ensure_language(interaction.guild, code, language)
@@ -913,12 +1148,12 @@ def register_commands(bot: Vertaalbot) -> None:
         except discord.HTTPException as error:
             # Ongeldige vlag of ontbrekende rechten: taal weer weghalen.
             del config["languages"][code]
-            await interaction.followup.send(f"⚠️ Toevoegen mislukt: {error}", ephemeral=True)
+            await interaction.followup.send(f"⚠️ Adding the language failed: {error}", ephemeral=True)
             return
         bot.store.save_guild(interaction.guild.id)
-        await interaction.followup.send(f"✅ {vlag} {naam} toegevoegd: <#{language['channel_id']}>", ephemeral=True)
-        await bot.audit(interaction.guild, "➕ Taal toegevoegd",
-                        f"{vlag} {naam} (`{code}`) door {interaction.user.mention}", important=True)
+        await interaction.followup.send(f"✅ {flag} {name} added: <#{language['channel_id']}>", ephemeral=True)
+        await bot.audit(interaction.guild, "➕ Language added",
+                        f"{flag} {name} (`{code}`) by {interaction.user.mention}", important=True)
 
     @tree.command(name="log", description="Stelt in wat er in het logkanaal komt")
     @app_commands.describe(niveau="alles, belangrijk of uit")
@@ -933,6 +1168,265 @@ def register_commands(bot: Vertaalbot) -> None:
         bot.store.guild(interaction.guild.id)["log_level"] = niveau.value
         bot.store.save_guild(interaction.guild.id)
         await interaction.response.send_message(f"✅ Log staat op `{niveau.value}`.", ephemeral=True)
+
+    # Aanmeldingen (voor moderators met Manage Roles) -----------------------
+
+    async def is_moderator(interaction: discord.Interaction) -> bool:
+        # Zelfde dubbele controle als is_admin, voor wie rollen mag beheren.
+        if interaction.permissions.manage_roles:
+            return True
+        await interaction.response.send_message(
+            "⛔ You don't have permission to use this command.", ephemeral=True)
+        return False
+
+    async def grant(interaction: discord.Interaction, user: discord.User, choice: str) -> None:
+        """Geeft de aanvrager de rol van zijn keuze en haalt de bezoekersrol weg."""
+        if not await is_moderator(interaction):
+            return
+        guild, label = interaction.guild, CHOICES[choice]
+        role = guild.get_role(bot.choice_roles[choice] or 0)
+        if role is None:
+            await interaction.response.send_message(
+                f"⚠️ The {label} role is missing or invalid in .env.", ephemeral=True)
+            return
+        request = bot.store.application(guild.id, user.id)
+        if request is None or request["choice"] != choice:
+            await interaction.response.send_message(
+                f"{user.mention} does not have a pending {label} application.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            member = guild.get_member(user.id) or await guild.fetch_member(user.id)
+            await member.add_roles(role, reason=f"Vertaalbot: geaccepteerd als {request['name']}")
+            visitor = guild.get_role(bot.visitor_role or 0)
+            if visitor in member.roles:
+                await member.remove_roles(visitor, reason="Vertaalbot: aanmelding geaccepteerd")
+        except discord.HTTPException:
+            log.exception("Rol geven mislukt")
+            await interaction.followup.send(
+                "⚠️ Could not update that member. Make sure the bot role is above Visitor, Member "
+                "and Ally.", ephemeral=True)
+            return
+        bot.store.delete_application(guild.id, user.id)
+        await interaction.followup.send(
+            f"✅ {user.mention} has been accepted as **{request['name']}** and given the {label} role.",
+            ephemeral=True)
+        await bot.audit(guild, "🎭 Aanmelding geaccepteerd",
+                        f"{user.mention} is **{request['name']}** en heeft {role.mention} gekregen "
+                        f"van {interaction.user.mention}.", important=True)
+
+    @tree.command(name="pending", description="Show role applications waiting for approval")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def pending(interaction: discord.Interaction):
+        if not await is_moderator(interaction):
+            return
+        rows = bot.store.applications(interaction.guild.id)
+        if not rows:
+            await interaction.response.send_message("No one is currently waiting for approval.", ephemeral=True)
+            return
+        lines = [
+            f"**{row['name']}** - <@{row['user_id']}> ({row['user_id']}) - "
+            + (f"wants **{CHOICES[row['choice']]}**" if row["choice"] else "*has not chosen yet*")
+            for row in rows
+        ]
+        await interaction.response.send_message(
+            ("Waiting for approval:\n" + "\n".join(lines))[:DISCORD_LIMIT], ephemeral=True)
+
+    @tree.command(name="accept", description="Approve a pending Member application")
+    @app_commands.describe(member="The applicant")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def accept(interaction: discord.Interaction, member: discord.User):
+        await grant(interaction, member, "member")
+
+    @tree.command(name="ally", description="Approve a pending Ally application")
+    @app_commands.describe(member="The applicant")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def ally(interaction: discord.Interaction, member: discord.User):
+        await grant(interaction, member, "ally")
+
+    @tree.command(name="deny", description="Remove a role application from the waiting list")
+    @app_commands.describe(member="The applicant")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def deny(interaction: discord.Interaction, member: discord.User):
+        if not await is_moderator(interaction):
+            return
+        request = bot.store.application(interaction.guild.id, member.id)
+        if request is None:
+            await interaction.response.send_message(
+                f"{member.mention} has no pending role application.", ephemeral=True)
+            return
+        bot.store.delete_application(interaction.guild.id, member.id)
+        await interaction.response.send_message(
+            f"{member.mention}'s application for **{request['name']}** was removed. They can apply "
+            "again by posting their in-game name.", ephemeral=True)
+
+    # Recruit search ---------------------------------------------------------
+
+    @tree.command(name="recruit", description="Post the recruit search button in this channel")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def recruit_search(interaction: discord.Interaction):
+        if not await is_moderator(interaction):
+            return
+        await interaction.response.send_message(recruit.LAUNCH_TEXT, view=recruit.launcher())
+
+    # Kanaal opruimen ----------------------------------------------------------
+
+    @tree.command(name="clear", description="Delete a number of member messages in this channel - the bot's own stay")
+    @app_commands.describe(amount="How many member messages to delete, newest first (default 100)")
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.guild_only()
+    async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 1000] = 100):
+        if not interaction.permissions.manage_messages:
+            await interaction.response.send_message(
+                "⛔ You don't have permission to use this command.", ephemeral=True)
+            return
+        channel = interaction.channel
+        if not hasattr(channel, "purge"):
+            await interaction.response.send_message("⚠️ I can't clear this kind of channel.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            # Eerst de nieuwste berichten van leden zoeken; bot-, webhook- en vastgepinde berichten tellen niet mee.
+            found: list[discord.Message] = []
+            async for message in channel.history(limit=CLEAR_SCAN_LIMIT):
+                if not (message.author.bot or message.webhook_id or message.pinned):
+                    found.append(message)
+                    if len(found) == amount:
+                        break
+            deleted = []
+            if found:
+                ids = {message.id for message in found}
+                for message_id in ids:
+                    # Vergeten vóór het verwijderen, zodat de vertalingen in de andere kanalen blijven staan.
+                    row = bot.store.copy(message_id)
+                    if row is not None:
+                        bot.store.delete_group(row["origin_id"])
+                deleted = await channel.purge(
+                    limit=None, after=discord.Object(id=found[-1].id - 1),
+                    check=lambda message: message.id in ids, reason=f"/clear door {interaction.user}")
+        except discord.HTTPException as error:
+            log.exception("Opruimen mislukt")
+            await interaction.followup.send(f"Could not clear this channel: {error}", ephemeral=True)
+            return
+        await bot.audit(interaction.guild, "🧹 Kanaal opgeruimd",
+                        f"{len(deleted)} bericht(en) in {channel.mention} door {interaction.user.mention}",
+                        important=True)
+        await interaction.followup.send(
+            f"🧹 Deleted {len(deleted)} message(s) from members. The bot's messages and pinned messages were kept.",
+            ephemeral=True)
+
+    # Alliantie: buitcheck, eventscores en spelerskaart ------------------------
+
+    RESOURCE_COOLDOWN = 60  # seconden per persoon, want elke aanvraag belast GGE-tracker
+    CLEAR_SCAN_LIMIT = 5000  # zoveel berichten kijkt /clear hoogstens terug om er genoeg van leden te vinden
+    resource_asked: dict[int, float] = {}
+
+    @tree.command(name="resourcecheck",
+                  description="Show the NOBLES resource (loot) check - only you see it")
+    @app_commands.guild_only()
+    async def resource_check(interaction: discord.Interaction):
+        # Voor iedereen, maar het antwoord is alleen voor de aanvrager; de wekelijkse post blijft in het kanaal.
+        last = resource_asked.get(interaction.user.id, 0)
+        if time.monotonic() - last < RESOURCE_COOLDOWN:
+            await interaction.response.send_message(
+                "Please wait a minute before asking for the resource check again.", ephemeral=True)
+            return
+        resource_asked[interaction.user.id] = time.monotonic()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            # Telt niet als de wekelijkse check, dus de geschiedenis blijft zoals hij was.
+            content, file = await alliance.resource_report(bot, save=False)
+        except Exception as error:
+            log.exception("Buitcheck met de hand mislukt")
+            await interaction.followup.send(f"Could not run the resource check: {error}", ephemeral=True)
+            return
+        await interaction.followup.send(content, file=file, ephemeral=True)
+
+    @tree.command(name="player", description="Show everything GGE-tracker knows about a player - only you see it")
+    @app_commands.describe(name="In-game name of the player")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def player(interaction: discord.Interaction, name: app_commands.Range[str, 1, 40]):
+        if not await is_moderator(interaction):
+            return
+        name = name.strip()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            card = await alliance.player_card(bot, name)
+        except Exception as error:
+            log.exception("Speler opzoeken mislukt")
+            await interaction.followup.send(f"Could not look up that player: {error}", ephemeral=True)
+            return
+        if isinstance(card, discord.Embed):
+            await interaction.followup.send(embed=card, ephemeral=True)
+            return
+        escape = discord.utils.escape_markdown
+        hint = f"\nDid you mean: {', '.join(escape(other) for other in card[:10])}" if card else ""
+        await interaction.followup.send(f"No player called **{escape(name)}** found.{hint}", ephemeral=True)
+
+    @tree.command(name="events", description="Look up a player's score per event run - pick the event afterwards")
+    @app_commands.describe(name="In-game name of the player")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def player_events(interaction: discord.Interaction, name: app_commands.Range[str, 1, 40]):
+        if not await is_moderator(interaction):
+            return
+        name = name.strip()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            card = await alliance.player_events(bot, name)
+        except Exception as error:
+            log.exception("Eventscores van speler opzoeken mislukt")
+            await interaction.followup.send(f"Could not look up that player: {error}", ephemeral=True)
+            return
+        if isinstance(card, discord.Embed):
+            await interaction.followup.send(embed=card, view=alliance.EventPicker(bot, name), ephemeral=True)
+            return
+        escape = discord.utils.escape_markdown
+        hint = f"\nDid you mean: {', '.join(escape(other) for other in card[:10])}" if card else ""
+        await interaction.followup.send(f"No player called **{escape(name)}** found.{hint}", ephemeral=True)
+
+    def score_command(command: str, label: str) -> None:
+        @tree.command(name=command, description=f"Privately check the latest {label} scores")
+        @app_commands.default_permissions(manage_roles=True)
+        @app_commands.guild_only()
+        async def scores(interaction: discord.Interaction):
+            if not await is_moderator(interaction):
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                content, files = await alliance.current_scores(bot, command)
+            except Exception as error:
+                log.exception("Eventscores opzoeken mislukt")
+                await interaction.followup.send(f"Could not check {command} scores: {error}", ephemeral=True)
+                return
+            await interaction.followup.send(content, files=files, ephemeral=True)
+
+    for command, (label, _) in alliance.SCORE_COMMANDS.items():
+        score_command(command, label)
+
+    @tree.command(name="postevent",
+                  description="Post the alliance results of event runs in that event's chat - pick them from a menu")
+    @app_commands.default_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def post_event(interaction: discord.Interaction):
+        # Het menu ziet alleen de aanvrager; de uitslag zelf komt voor iedereen in het kanaal van het event.
+        if not await is_moderator(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            menu = await alliance.post_menu(bot, channel_id=interaction.channel_id)  # in een eventkanaal: alleen dat event
+        except Exception as error:
+            log.exception("Eventuitslagen ophalen mislukt")
+            await interaction.followup.send(f"Could not load the event results: {error}", ephemeral=True)
+            return
+        menu.message = await interaction.followup.send(menu.text(), view=menu, ephemeral=True)
 
 
 # --------------------------------------------------------------------------
@@ -970,7 +1464,19 @@ def main() -> None:
         max_concurrent=int(os.getenv("MAX_CONCURRENT", "5")),
         preset_channels=parse_channels(os.getenv("LANGUAGE_CHANNELS", "")),
         preset_welcome=int(os.getenv("WELCOME_CHANNEL_ID") or 0) or None,
+        verify_channel=int(os.getenv("VERIFY_CHANNEL_ID") or 0) or None,
+        visitor_role=int(os.getenv("UNVERIFIED_ROLE_ID") or 0) or None,
+        member_role=int(os.getenv("VERIFIED_ROLE_ID") or 0) or None,
+        ally_role=int(os.getenv("ALLY_ROLE_ID") or 0) or None,
+        gge_server=os.getenv("GGE_SERVER") or "E4K_WORLD2",
+        gge_api_key=os.getenv("GGE_TRACKER_API_KEY", ""),
+        alliance_settings=alliance.Settings.from_env(),
     )
+    # Logs ook naar een bestand; discord.py voegt zijn console-handler aan dezelfde root logger toe.
+    log_file = os.getenv("BOT_LOG_FILE") or "vertaalbot.log"
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(file_handler)
     # log_handler van discord.py zet de logging op; tokens worden nergens gelogd.
     bot.run(os.environ["DISCORD_TOKEN"], root_logger=True)
 
