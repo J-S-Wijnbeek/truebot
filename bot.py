@@ -1,7 +1,7 @@
 """Vertaalbot voor Discord.
 
 Spiegelt berichten tussen taalkanalen en vertaalt ze met Claude.
-Laat nieuwe leden zich aanmelden met hun spelnaam; moderators geven daarna de rol.
+Laat nieuwe leden privé hun rol en spelnaam aanvragen; moderators geven daarna de rol.
 Zoekt nieuwe spelers op buit en eventscores (recruit.py) en houdt de buit en eventscores van de
 eigen alliantie bij (alliance.py).
 Zie README.md voor de installatie en de werking.
@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import time
@@ -41,11 +42,17 @@ DEFAULT_LANGUAGES = {
 LOG_LEVELS = ("alles", "belangrijk", "uit")
 BUDGET_WARNINGS = (50, 80, 100)  # waarschuwing in het log bij deze percentages van het dagbudget
 CHOICE_PREFIX = "vertaalbot:keuze:"
-CHOICES = {"member": "Member", "ally": "Ally"}  # keuze bij het aanmelden en de naam van de rol
-APPLY_WELCOME = (
-    "Welcome {member}! To get access, post your in-game name in this channel (nothing else, just "
-    "the name), then pick Member or Ally with the buttons.\n"
-    "⚠️ It must be spelled exactly as it appears in-game (same capitalization, spaces, everything)."
+CHOICES = {"rift": "Rift", "member": "Member", "ally": "Ally"}
+ROLE_BUTTON_PREFIX = "vertaalbot:role:"
+ROLE_PANEL_TEXT = (
+    "## Choose your role\n"
+    "Select Rift, Member or Ally, then enter your in-game name in the private form. "
+    "A moderator will review your request."
+)
+WELCOME_MESSAGES = (
+    "Welcome to the server, {member}!",
+    "Glad to have you here, {member}! Welcome!",
+    "Everyone, welcome {member} to the server!",
 )
 
 SYSTEM_PROMPT = """You translate chat messages in a Discord server from {src} to {dst}.
@@ -407,6 +414,28 @@ class Store:
 # De bot
 # --------------------------------------------------------------------------
 
+class ApplicationForm(discord.ui.Modal):
+    def __init__(self, bot: Vertaalbot, choice: str):
+        super().__init__(title=f"Request {CHOICES[choice]}")
+        self.bot = bot
+        self.choice = choice
+        self.name_input = discord.ui.TextInput(
+            label="In-game name", placeholder="Exactly as it appears in-game", max_length=32)
+        self.add_item(self.name_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        name = normalize_name(self.name_input.value)
+        if not looks_like_name(name):
+            await interaction.response.send_message(
+                "Enter a valid in-game name without links or mentions. Please try again.",
+                ephemeral=True)
+            return
+        self.bot.store.set_application(interaction.guild.id, interaction.user.id, name, self.choice)
+        await interaction.response.send_message(
+            f"Your request for **{CHOICES[self.choice]}** as **{discord.utils.escape_markdown(name)}** "
+            "has been submitted for moderator approval.", ephemeral=True)
+
+
 class Vertaalbot(discord.Client):
     def __init__(self, store: Store, anthropic: AsyncAnthropic, *, model: str,
                  context_size: int = 10, max_length: int = 1500,
@@ -416,6 +445,7 @@ class Vertaalbot(discord.Client):
                  preset_channels: dict[str, int] | None = None, preset_welcome: int | None = None,
                  verify_channel: int | None = None, visitor_role: int | None = None,
                  member_role: int | None = None, ally_role: int | None = None,
+                 rift_role: int | None = None, visitor_welcome_channel: int | None = None,
                  gge_server: str = "E4K_WORLD2", gge_api_key: str = "",
                  alliance_settings: alliance.Settings | None = None):
         intents = discord.Intents.default()
@@ -438,10 +468,11 @@ class Vertaalbot(discord.Client):
         # Bestaande kanalen uit .env die /setup gebruikt in plaats van nieuwe aan te maken.
         self.preset_channels = preset_channels or {}
         self.preset_welcome = preset_welcome
-        # Aanmelden: het kanaal waar nieuwe leden hun spelnaam typen en de rollen die erbij horen.
+        # Aanmelden en het aparte kanaal voor welkomstberichten.
         self.verify_channel = verify_channel
+        self.visitor_welcome_channel = visitor_welcome_channel
         self.visitor_role = visitor_role
-        self.choice_roles = {"member": member_role, "ally": ally_role}
+        self.choice_roles = {"rift": rift_role, "member": member_role, "ally": ally_role}
         self.cleaned = False  # oude servercommando's zijn opgeruimd
         # Recruit search: de GGE-tracker client en per moderator de filters van het open paneel.
         self.tracker = recruit.Tracker(gge_server, gge_api_key)
@@ -501,6 +532,15 @@ class Vertaalbot(discord.Client):
             self.cleaned = True
             for guild in self.guilds:
                 await self.tree.sync(guild=guild)
+        for guild in self.guilds:
+            channel = guild.get_channel(self.verify_channel or 0)
+            if channel is not None:
+                try:
+                    await self.post_role_panel(guild, channel)
+                except discord.HTTPException:
+                    log.exception("Rolkeuzepaneel plaatsen mislukt in %s", guild)
+        if self.verify_channel and not any(guild.get_channel(self.verify_channel) for guild in self.guilds):
+            log.warning("Pending-kanaal %s niet gevonden; rolkeuzepaneel niet geplaatst", self.verify_channel)
 
     # Logkanaal ------------------------------------------------------------
 
@@ -602,8 +642,13 @@ class Vertaalbot(discord.Client):
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
+        if message.channel.id == self.visitor_welcome_channel:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                log.exception("Bericht in welkomstkanaal verwijderen mislukt")
+            return
         if message.channel.id == self.verify_channel:
-            await self.apply(message)
             return
         report_channels = {event.channel_id for event in self.alliance_settings.events}
         report_channels.add(self.alliance_settings.resource_channel)
@@ -878,18 +923,20 @@ class Vertaalbot(discord.Client):
     # Aanmelden ------------------------------------------------------------
 
     async def on_member_join(self, member: discord.Member) -> None:
-        """Nieuw lid: krijgt de bezoekersrol en een uitleg in het aanmeldkanaal."""
-        channel = member.guild.get_channel(self.verify_channel or 0)
-        if channel is None:
-            return
+        """Geef Visitor en plaats een welkomstbericht in het aparte welkomstkanaal."""
         role = member.guild.get_role(self.visitor_role or 0)
         try:
             if role is not None:
                 await member.add_roles(role, reason="Vertaalbot: nieuw lid")
-            await channel.send(APPLY_WELCOME.format(member=member.mention),
-                               allowed_mentions=discord.AllowedMentions(users=[member]))
         except discord.HTTPException as error:
-            log.warning("Verwelkomen van %s mislukt: %s", member, error)
+            log.warning("Visitor-rol geven aan %s mislukt: %s", member, error)
+        channel = member.guild.get_channel(self.visitor_welcome_channel or 0)
+        if channel is not None:
+            try:
+                await channel.send(random.choice(WELCOME_MESSAGES).format(member=member.mention),
+                                   allowed_mentions=discord.AllowedMentions(users=[member]))
+            except discord.HTTPException as error:
+                log.warning("Verwelkomen van %s mislukt: %s", member, error)
 
     async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
         self.store.delete_application(payload.guild_id, payload.user.id)
@@ -905,40 +952,38 @@ class Vertaalbot(discord.Client):
         except discord.HTTPException as error:
             log.warning("Opruimen in eventkanaal mislukt: %s", error)
 
-    async def apply(self, message: discord.Message) -> None:
-        """Bericht in het aanmeldkanaal: de spelnaam vastleggen en om Member of Ally vragen."""
-        author = message.author
-        name = normalize_name(message.content)
-        if not looks_like_name(name):
-            # Geen naam: uitleggen waarom en beide berichten na 15 seconden opruimen.
-            hint = await message.reply(f"{author.mention}, post only your in-game name here - nothing else.")
-            await hint.delete(delay=15)
-            await message.delete(delay=15)
-            return
-
-        # Het Discord-ID komt uit het bericht zelf en kan dus niet verkeerd getypt of vervalst worden.
-        self.store.set_application(message.guild.id, author.id, name)
+    def role_panel_view(self) -> discord.ui.View:
         view = discord.ui.View(timeout=None)
         for choice, label in CHOICES.items():
-            # Het ID van de aanvrager zit in de knop, zodat alleen hij zijn eigen vraag kan beantwoorden.
             view.add_item(discord.ui.Button(
-                label=label, custom_id=f"{CHOICE_PREFIX}{choice}:{author.id}",
+                label=label, custom_id=ROLE_BUTTON_PREFIX + choice,
                 style=discord.ButtonStyle.primary if choice == "member" else discord.ButtonStyle.secondary))
-        await message.reply(
-            f"{author.mention}, registered as **{name}**. Are you joining as a Member or as an Ally?",
-            view=view, allowed_mentions=discord.AllowedMentions(users=[author]))
+        return view
+
+    async def post_role_panel(self, guild: discord.Guild, channel: discord.TextChannel) -> None:
+        key = f"role_panel:{guild.id}:{channel.id}"
+        message_id = self.store.state(key)
+        if message_id:
+            try:
+                await channel.get_partial_message(message_id).edit(
+                    content=ROLE_PANEL_TEXT, view=self.role_panel_view())
+                return
+            except discord.NotFound:
+                pass
+        message = await channel.send(ROLE_PANEL_TEXT, view=self.role_panel_view())
+        self.store.set_state(key, message.id)
 
     async def choose(self, interaction: discord.Interaction, choice: str, owner_id: int) -> None:
         """Klik op Member of Ally onder een aanmelding."""
         if interaction.user.id != owner_id:
             await interaction.response.send_message(
-                "This is not your verification request - post your own in-game name to start one.",
+                "This is not your verification request - use the role selection panel to start one.",
                 ephemeral=True)
             return
         request = self.store.application(interaction.guild.id, owner_id)
         if request is None:
             await interaction.response.edit_message(
-                content="This request is no longer active. Post your in-game name again to start over.",
+                content="This request is no longer active. Use the role selection panel to start over.",
                 view=None)
             return
         self.store.set_application(interaction.guild.id, owner_id, request["name"], choice)
@@ -969,6 +1014,14 @@ class Vertaalbot(discord.Client):
         custom_id = (interaction.data or {}).get("custom_id", "")
         if custom_id == recruit.OPEN_BUTTON:
             await recruit.open_panel(self, interaction)
+            return
+        if custom_id.startswith(ROLE_BUTTON_PREFIX):
+            choice = custom_id[len(ROLE_BUTTON_PREFIX):]
+            if choice in CHOICES and interaction.channel_id == self.verify_channel:
+                await interaction.response.send_modal(ApplicationForm(self, choice))
+            else:
+                await interaction.response.send_message(
+                    "This role selection is no longer available.", ephemeral=True)
             return
         if custom_id.startswith(CHOICE_PREFIX):
             choice, _, owner_id = custom_id[len(CHOICE_PREFIX):].partition(":")
@@ -1179,20 +1232,23 @@ def register_commands(bot: Vertaalbot) -> None:
             "⛔ You don't have permission to use this command.", ephemeral=True)
         return False
 
-    async def grant(interaction: discord.Interaction, user: discord.User, choice: str) -> None:
+    async def grant(interaction: discord.Interaction, user: discord.User, choice: str | None = None) -> None:
         """Geeft de aanvrager de rol van zijn keuze en haalt de bezoekersrol weg."""
         if not await is_moderator(interaction):
             return
-        guild, label = interaction.guild, CHOICES[choice]
+        guild = interaction.guild
+        request = bot.store.application(guild.id, user.id)
+        if request is None or request["choice"] not in CHOICES or (choice and request["choice"] != choice):
+            label = f" {CHOICES[choice]}" if choice else ""
+            await interaction.response.send_message(
+                f"{user.mention} does not have a pending{label} application.", ephemeral=True)
+            return
+        choice = request["choice"]
+        label = CHOICES[choice]
         role = guild.get_role(bot.choice_roles[choice] or 0)
         if role is None:
             await interaction.response.send_message(
                 f"⚠️ The {label} role is missing or invalid in .env.", ephemeral=True)
-            return
-        request = bot.store.application(guild.id, user.id)
-        if request is None or request["choice"] != choice:
-            await interaction.response.send_message(
-                f"{user.mention} does not have a pending {label} application.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -1204,8 +1260,8 @@ def register_commands(bot: Vertaalbot) -> None:
         except discord.HTTPException:
             log.exception("Rol geven mislukt")
             await interaction.followup.send(
-                "⚠️ Could not update that member. Make sure the bot role is above Visitor, Member "
-                "and Ally.", ephemeral=True)
+                "⚠️ Could not update that member. Make sure the bot role is above Visitor, Rift, "
+                "Member and Ally.", ephemeral=True)
             return
         bot.store.delete_application(guild.id, user.id)
         await interaction.followup.send(
@@ -1233,12 +1289,12 @@ def register_commands(bot: Vertaalbot) -> None:
         await interaction.response.send_message(
             ("Waiting for approval:\n" + "\n".join(lines))[:DISCORD_LIMIT], ephemeral=True)
 
-    @tree.command(name="accept", description="Approve a pending Member application")
+    @tree.command(name="accept", description="Approve a pending role application")
     @app_commands.describe(member="The applicant")
     @app_commands.default_permissions(manage_roles=True)
     @app_commands.guild_only()
     async def accept(interaction: discord.Interaction, member: discord.User):
-        await grant(interaction, member, "member")
+        await grant(interaction, member)
 
     @tree.command(name="ally", description="Approve a pending Ally application")
     @app_commands.describe(member="The applicant")
@@ -1262,7 +1318,7 @@ def register_commands(bot: Vertaalbot) -> None:
         bot.store.delete_application(interaction.guild.id, member.id)
         await interaction.response.send_message(
             f"{member.mention}'s application for **{request['name']}** was removed. They can apply "
-            "again by posting their in-game name.", ephemeral=True)
+            "again using the role selection panel.", ephemeral=True)
 
     # Recruit search ---------------------------------------------------------
 
@@ -1347,6 +1403,16 @@ def register_commands(bot: Vertaalbot) -> None:
             await interaction.followup.send(f"Could not run the resource check: {error}", ephemeral=True)
             return
         await interaction.followup.send(content, file=file, ephemeral=True)
+
+    @tree.command(name="scoreboard",
+                  description="Get the link to the scoreboard page with every member's loot and event scores")
+    @app_commands.guild_only()
+    async def scoreboard(interaction: discord.Interaction):
+        # Voor iedereen: alleen een link, dus geen wachttijd nodig. Het antwoord ziet alleen de aanvrager.
+        settings = bot.alliance_settings
+        await interaction.response.send_message(
+            f"**{settings.alliance_name} scoreboard:** {settings.scoreboard_url}\n"
+            "Weekly loot and the last four runs of every event for all members.", ephemeral=True)
 
     @tree.command(name="player", description="Show everything GGE-tracker knows about a player - only you see it")
     @app_commands.describe(name="In-game name of the player")
@@ -1465,9 +1531,11 @@ def main() -> None:
         preset_channels=parse_channels(os.getenv("LANGUAGE_CHANNELS", "")),
         preset_welcome=int(os.getenv("WELCOME_CHANNEL_ID") or 0) or None,
         verify_channel=int(os.getenv("VERIFY_CHANNEL_ID") or 0) or None,
+        visitor_welcome_channel=int(os.getenv("VISITOR_WELCOME_CHANNEL_ID") or 0) or None,
         visitor_role=int(os.getenv("UNVERIFIED_ROLE_ID") or 0) or None,
         member_role=int(os.getenv("VERIFIED_ROLE_ID") or 0) or None,
         ally_role=int(os.getenv("ALLY_ROLE_ID") or 0) or None,
+        rift_role=int(os.getenv("RIFT_ROLE_ID") or 0) or None,
         gge_server=os.getenv("GGE_SERVER") or "E4K_WORLD2",
         gge_api_key=os.getenv("GGE_TRACKER_API_KEY", ""),
         alliance_settings=alliance.Settings.from_env(),

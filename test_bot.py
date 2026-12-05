@@ -224,9 +224,9 @@ class Client(unittest.IsolatedAsyncioTestCase):
     async def test_commands_registered(self):
         client = bot.Vertaalbot(bot.Store(":memory:"), anthropic=None, model="test")
         names = sorted(command.name for command in client.tree.get_commands())
-        self.assertEqual(names, ["accept", "add-language", "ally", "berimond", "bloodcrow", "clear", "deny", "events",
-                                 "log", "nomad", "pending", "player", "postevent", "recruit", "resourcecheck",
-                                 "samurai", "setup"])
+        self.assertEqual(names, ["accept", "add-language", "ally", "berimond", "bloodcrow", "clear", "deny",
+                                 "events", "log", "nomad", "pending", "player", "postevent", "recruit",
+                                 "resourcecheck", "samurai", "scoreboard", "setup"])  # /event all is weg
         view = client.language_view({"languages": bot.DEFAULT_LANGUAGES})
         self.assertEqual([item.custom_id for item in view.children],
                          ["vertaalbot:taal:ru", "vertaalbot:taal:en"])
@@ -264,75 +264,104 @@ class Client(unittest.IsolatedAsyncioTestCase):
         await client.close()
 
     async def test_application_flow(self):
-        """Naam typen, Member kiezen, /accept: de aanvrager krijgt Member en verliest Visitor."""
+        """Privé aanvragen en met /accept alle drie rollen kunnen goedkeuren."""
         import discord
         from types import SimpleNamespace as NS
         from unittest.mock import AsyncMock
         client = bot.Vertaalbot(bot.Store(":memory:"), anthropic=None, model="test",
-                                verify_channel=50, visitor_role=1, member_role=2, ally_role=3)
-        visitor, member_role, ally_role = NS(id=1), NS(id=2, mention="<@&2>"), NS(id=3, mention="<@&3>")
+                                verify_channel=50, visitor_role=1, member_role=2, ally_role=3, rift_role=4)
+        visitor = NS(id=1)
+        roles = {2: NS(id=2, mention="<@&2>"), 3: NS(id=3, mention="<@&3>"),
+                 4: NS(id=4, mention="<@&4>")}
         applicant = NS(id=7, mention="<@7>", bot=False, roles=[visitor],
                        add_roles=AsyncMock(), remove_roles=AsyncMock())
-        guild = NS(id=9, get_role={1: visitor, 2: member_role, 3: ally_role}.get,
+        guild = NS(id=9, get_role={1: visitor, **roles}.get,
                    get_member={7: applicant}.get, get_channel=lambda channel_id: None)
+        self.assertEqual([item.custom_id for item in client.role_panel_view().children],
+                         ["vertaalbot:role:rift", "vertaalbot:role:member", "vertaalbot:role:ally"])
 
-        # Gepraat wordt geweigerd en opgeruimd, een naam wordt vastgelegd met twee knoppen eronder.
-        def post(content):
-            return NS(guild=guild, author=applicant, content=content, webhook_id=None,
-                      type=discord.MessageType.default, channel=NS(id=50), delete=AsyncMock(),
-                      reply=AsyncMock(return_value=NS(delete=AsyncMock())))
-        chatter = post("hello, how do I get access to this server?")
-        await client.on_message(chatter)
-        chatter.delete.assert_awaited_once_with(delay=15)
-        self.assertIsNone(client.store.application(9, 7))
-        message = post("  Big   Dyl ")
-        await client.on_message(message)
-        self.assertEqual(client.store.application(9, 7)["name"], "Big Dyl")
-        view = message.reply.call_args.kwargs["view"]
-        self.assertEqual([item.custom_id for item in view.children],
-                         ["vertaalbot:keuze:member:7", "vertaalbot:keuze:ally:7"])
-
-        # Alleen de aanvrager zelf kan kiezen.
-        original = NS(delete=AsyncMock())
-        prompt = NS(delete=AsyncMock(), reference=NS(message_id=100),
-                    channel=NS(get_partial_message=lambda message_id: original))
-        def click(user):
-            return NS(type=discord.InteractionType.component, guild=guild, user=user, message=prompt,
-                      data={"custom_id": "vertaalbot:keuze:member:7"},
-                      response=NS(send_message=AsyncMock(), edit_message=AsyncMock()))
-        await client.on_interaction(click(NS(id=8)))
-        self.assertIsNone(client.store.application(9, 7)["choice"])
-        await client.on_interaction(click(applicant))
-        self.assertEqual(client.store.application(9, 7)["choice"], "member")
-        prompt.delete.assert_awaited_once_with(delay=30)
-        original.delete.assert_awaited_once_with(delay=30)
-
-        # Zonder Manage Roles gebeurt er niets; /ally past niet bij een Member-aanvraag.
         def command(allowed=True):
             return NS(guild=guild, user=NS(mention="<@5>"), permissions=NS(manage_roles=allowed),
                       response=NS(send_message=AsyncMock(), defer=AsyncMock()), followup=NS(send=AsyncMock()))
         run = lambda name, interaction: client.tree.get_command(name).callback(interaction, applicant)
-        await run("accept", command(allowed=False))
+        for choice, role_id in (("rift", 4), ("member", 2), ("ally", 3)):
+            click = NS(type=discord.InteractionType.component, guild=guild, channel_id=50,
+                       user=applicant, data={"custom_id": f"vertaalbot:role:{choice}"},
+                       response=NS(send_modal=AsyncMock(), send_message=AsyncMock()))
+            await client.on_interaction(click)
+            form = click.response.send_modal.call_args.args[0]
+            self.assertIsInstance(form, bot.ApplicationForm)
+            form.name_input._value = "  Big   Dyl "
+            submission = NS(guild=guild, user=applicant, response=NS(send_message=AsyncMock()))
+            await form.on_submit(submission)
+            self.assertTrue(submission.response.send_message.call_args.kwargs["ephemeral"])
+            self.assertEqual(client.store.application(9, 7)["choice"], choice)
+            self.assertEqual(client.store.application(9, 7)["name"], "Big Dyl")
+
+            listing = command()
+            await client.tree.get_command("pending").callback(listing)
+            self.assertIn(f"wants **{bot.CHOICES[choice]}**", listing.response.send_message.call_args.args[0])
+            await run("accept", command(allowed=False))
+            accepted = command()
+            await run("accept", accepted)
+            self.assertIs(applicant.add_roles.call_args.args[0], roles[role_id])
+            self.assertIs(applicant.remove_roles.call_args.args[0], visitor)
+            self.assertIn(f"given the {bot.CHOICES[choice]} role", accepted.followup.send.call_args.args[0])
+            self.assertIsNone(client.store.application(9, 7))
+
+        invalid = bot.ApplicationForm(client, "rift")
+        invalid.name_input._value = "https://example.com"
+        submission = NS(guild=guild, user=applicant, response=NS(send_message=AsyncMock()))
+        await invalid.on_submit(submission)
+        self.assertTrue(submission.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertIsNone(client.store.application(9, 7))
+
+        wrong_channel = NS(type=discord.InteractionType.component, guild=guild, channel_id=51,
+                           user=applicant, data={"custom_id": "vertaalbot:role:rift"},
+                           response=NS(send_modal=AsyncMock(), send_message=AsyncMock()))
+        await client.on_interaction(wrong_channel)
+        wrong_channel.response.send_modal.assert_not_awaited()
+        self.assertTrue(wrong_channel.response.send_message.call_args.kwargs["ephemeral"])
+
+        client.store.set_application(9, 7, "Big Dyl", "member")
         wrong = command()
         await run("ally", wrong)
         self.assertIn("does not have a pending Ally", wrong.response.send_message.call_args.args[0])
-        applicant.add_roles.assert_not_awaited()
-
-        listing = command()
-        await client.tree.get_command("pending").callback(listing)
-        self.assertIn("**Big Dyl** - <@7> (7) - wants **Member**", listing.response.send_message.call_args.args[0])
-
-        accepted = command()
-        await run("accept", accepted)
-        self.assertIs(applicant.add_roles.call_args.args[0], member_role)
-        self.assertIs(applicant.remove_roles.call_args.args[0], visitor)
-        self.assertIn("given the Member role", accepted.followup.send.call_args.args[0])
-        self.assertIsNone(client.store.application(9, 7))
 
         # Wie de server verlaat, verdwijnt van de wachtlijst.
         client.store.set_application(9, 7, "Big Dyl", "ally")
         await client.on_raw_member_remove(NS(guild_id=9, user=NS(id=7)))
         self.assertIsNone(client.store.application(9, 7))
+        await client.close()
+
+    async def test_welcome_and_persistent_role_panel(self):
+        import discord
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        client = bot.Vertaalbot(bot.Store(":memory:"), anthropic=None, model="test",
+                                verify_channel=50, visitor_welcome_channel=60, visitor_role=1)
+        visitor = NS(id=1)
+        welcome = NS(id=60, send=AsyncMock())
+        partial = NS(edit=AsyncMock())
+        pending = NS(id=50, send=AsyncMock(return_value=NS(id=99)),
+                     get_partial_message=lambda message_id: partial)
+        guild = NS(id=9, get_role={1: visitor}.get, get_channel={50: pending, 60: welcome}.get)
+        member = NS(id=7, mention="<@7>", bot=False, guild=guild, add_roles=AsyncMock())
+        await client.on_member_join(member)
+        member.add_roles.assert_awaited_once()
+        self.assertIn("<@7>", welcome.send.call_args.args[0])
+        pending.send.assert_not_awaited()
+        message = NS(guild=guild, author=member, webhook_id=None,
+                     type=discord.MessageType.default, channel=welcome, delete=AsyncMock())
+        await client.on_message(message)
+        message.delete.assert_awaited_once_with()
+        message.channel = pending
+        await client.on_message(message)
+        message.delete.assert_awaited_once_with()
+        await client.post_role_panel(guild, pending)
+        await client.post_role_panel(guild, pending)
+        pending.send.assert_awaited_once()
+        partial.edit.assert_awaited_once()
         await client.close()
 
 
@@ -1170,6 +1199,12 @@ class Alliance(unittest.IsolatedAsyncioTestCase):
         await client.tree.get_command("resourcecheck").callback(asked)
         asked.followup.send.assert_not_called()
         self.assertIn("wait", asked.response.send_message.call_args.args[0])
+        asked = command()
+        asked.permissions = NS(manage_roles=False)  # ook voor gewone leden
+        await client.tree.get_command("scoreboard").callback(asked)
+        self.assertIn(alliance.Settings().scoreboard_url, asked.response.send_message.call_args.args[0])
+        self.assertTrue(asked.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertIsNone(client.tree.get_command("scoreboard").default_permissions)
         await client.close()
 
     async def test_clear_keeps_bot_messages(self):

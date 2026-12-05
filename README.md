@@ -2,7 +2,7 @@
 
 Een Discord-bot die een server met meerdere talen laat voelen als één gesprek. Iedereen kiest een taal met een vlag, ziet alleen het kanaal van die taal, en leest en schrijft daar in zijn eigen taal. De bot vertaalt elk bericht met Claude en zet het in de kanalen van de andere talen, met de naam en profielfoto van de echte afzender.
 
-Dezelfde bot regelt ook het aanmelden van nieuwe leden (spelnaam typen, moderator keurt goed, bot geeft de rol) en de recruit search (spelers zoeken op buit en eventscores). Die twee komen uit de oude rollenbot en zijn hier samengevoegd.
+Dezelfde bot regelt ook het aanmelden van nieuwe leden (rol kiezen, privé spelnaam invullen, moderator keurt goed) en de recruit search (spelers zoeken op buit en eventscores). Die twee komen uit de oude rollenbot en zijn hier samengevoegd.
 
 > **Status:** de code staat in `bot.py` en `recruit.py`. De losse onderdelen zijn getest met `python -m unittest`; het aanmelden en het zoekpaneel zijn nog niet op de echte Discord-server uitgeprobeerd.
 
@@ -18,7 +18,7 @@ Dezelfde bot regelt ook het aanmelden van nieuwe leden (spelnaam typen, moderato
 - **Bijlagen:** afbeeldingen en bestanden gaan mee. Berichten met alleen emoji's of links worden niet vertaald maar wel doorgezet.
 - **Reacties:** onder een vertaald bericht staat een regeltje met reacties uit de andere kanalen, bijvoorbeeld `👍 Ivan, Olga · 😂 Dmitri`.
 - **Log:** een logkanaal voor beheerders met originelen, vertalingen, bewerkingen, verwijderingen en rolwissels.
-- **Aanmelden:** een nieuw lid typt zijn spelnaam in het aanmeldkanaal en kiest Member of Ally. Een moderator keurt goed met `/accept` of `/ally` en de bot geeft de rol. Zie [Aanmelden](#aanmelden).
+- **Aanmelden:** een nieuw lid kiest Rift, Member of Ally en vult privé zijn spelnaam in. Een moderator keurt goed met `/accept`. Zie [Aanmelden](#aanmelden).
 - **Recruit search:** moderators zoeken spelers op buit, level, might en eventscores, met de uitkomst als spreadsheet. Zie [Recruit search](#recruit-search).
 
 ## Wat Discord niet toelaat
@@ -53,7 +53,7 @@ Dezelfde bot regelt ook het aanmelden van nieuwe leden (spelnaam typen, moderato
    - Embed Links
    - Attach Files
 6. Open de link onderaan de pagina en voeg de bot toe aan je server.
-7. Ga in je server naar **Serverinstellingen → Rollen** en sleep de rol van de bot naar boven. Hij moet boven de taalrollen en boven Visitor, Member en Ally staan, anders mag hij ze niet uitdelen.
+7. Ga in je server naar **Serverinstellingen → Rollen** en sleep de rol van de bot naar boven. Hij moet boven de taalrollen en boven Visitor, Rift, Member en Ally staan, anders mag hij ze niet uitdelen.
 
 ## Stap 2: de bestanden klaarzetten
 
@@ -90,9 +90,11 @@ CONTEXT_MESSAGES=10
 WELCOME_CHANNEL_ID=1544331201664520192
 LANGUAGE_CHANNELS=en:1571606720235446423,ru:1571606767924809909
 VERIFY_CHANNEL_ID=1544331201664520192
+VISITOR_WELCOME_CHANNEL_ID=1484340216121659562
 UNVERIFIED_ROLE_ID=1513902583465644032
 VERIFIED_ROLE_ID=1513904245311541308
 ALLY_ROLE_ID=1544421600848515154
+RIFT_ROLE_ID=1578720890399498351
 GGE_SERVER=E4K_WORLD2
 GGE_TRACKER_API_KEY=
 RATE_LIMIT_PER_MINUTE=30
@@ -110,13 +112,15 @@ MAX_MESSAGE_LENGTH=1500
 | `CONTEXT_MESSAGES` | Hoeveel eerdere berichten als context meegaan |
 | `WELCOME_CHANNEL_ID` | Bestaand kanaal voor de vlagknoppen. Leeg = de bot maakt `#kies-je-taal` aan |
 | `LANGUAGE_CHANNELS` | Bestaande taalkanalen als `code:kanaal-id`, gescheiden door komma's. Leeg = de bot maakt `#chat-ru` en `#chat-en` aan |
-| `VERIFY_CHANNEL_ID` | Het kanaal waar nieuwe leden hun spelnaam typen. Leeg = aanmelden staat uit |
+| `VERIFY_CHANNEL_ID` | Het pending-kanaal met het rolkeuzepaneel. Leeg = geen paneel |
+| `VISITOR_WELCOME_CHANNEL_ID` | Apart kanaal voor willekeurige welkomstberichten; gewone berichten worden direct verwijderd |
 | `UNVERIFIED_ROLE_ID` | De rol Visitor: krijgt een nieuw lid bij binnenkomst en verliest hij bij goedkeuring |
-| `VERIFIED_ROLE_ID`, `ALLY_ROLE_ID` | De rollen Member en Ally die `/accept` en `/ally` uitdelen |
+| `VERIFIED_ROLE_ID`, `ALLY_ROLE_ID`, `RIFT_ROLE_ID` | De rollen Member, Ally en Rift die `/accept` uitdeelt |
 | `GGE_SERVER` | De spelserver bij GGE-tracker voor de recruit search. Standaard `E4K_WORLD2` |
 | `GGE_TRACKER_API_KEY` | Optioneel. Een partnersleutel van GGE-tracker verhoogt de limiet; zonder sleutel werkt het ook |
 | `RESOURCE_CHECK_CHANNEL_ID` | Het buitkanaal (lootscores): hier komt elke zondag om 23:59 de wekelijkse buitcheck |
 | `RESOURCE_CHECK_NOMAD_CHANNEL_ID`, `RESOURCE_CHECK_SAMURAI_CHANNEL_ID`, `RESOURCE_CHECK_BERIMOND_CHANNEL_ID`, `RESOURCE_CHECK_BLOODCROW_CHANNEL_ID` | Per event het kanaal waar de eindscores van de alliantie komen zodra het event voorbij is (Berimond Invasion en Berimond Kingdom delen één kanaal) |
+| `SCOREBOARD_URL` | Optioneel. De link die `/scoreboard` geeft; leeg = de huidige scorebord-pagina |
 
 Bij het starten vergelijkt de bot alle beschikbare afgeronde eventruns met eerdere eindscoreberichten
 in de betreffende eventkanalen en plaatst ontbrekende runs, ook als hij meerdere runs offline was.
@@ -183,16 +187,15 @@ De bot maakt dan de rollen, de taalkanalen, de webhooks, het logkanaal en een we
 /setup kanaal:#welkom
 ```
 
-Zorg dat gewone leden in dat kanaal niet kunnen typen, zodat het keuzebericht bovenaan blijft. Gebruik er dus niet het aanmeldkanaal voor: daar typen nieuwe leden hun naam en schuift het keuzebericht weg.
+Zorg dat gewone leden in dat kanaal niet kunnen typen, zodat het taalkeuzebericht bovenaan blijft.
 
 ## Aanmelden
 
-Het aanmelden werkt zodra `VERIFY_CHANNEL_ID` en de drie rollen in `.env` staan; `/setup` is er niet voor nodig.
+Stel `VERIFY_CHANNEL_ID`, `VISITOR_WELCOME_CHANNEL_ID` en de vier rollen in `.env` in. Het rolkeuzepaneel wordt bij het starten in het pending-kanaal geplaatst of bijgewerkt; `/setup` is er niet voor nodig. Het welkomstkanaal moet een ander kanaal zijn. De bot heeft daar Manage Messages nodig om gewone berichten te verwijderen.
 
-1. Een nieuw lid krijgt de rol Visitor en een welkomstbericht in het aanmeldkanaal.
-2. Hij typt daar zijn spelnaam, precies zoals in het spel, en verder niets. Een bericht dat geen naam is (een zin, een link, een ping) wordt na 15 seconden opgeruimd.
-3. Onder de naam verschijnen de knoppen **Member** en **Ally**. Alleen de aanvrager zelf kan kiezen.
-4. Een moderator bekijkt de wachtlijst met `/pending` en keurt goed met `/accept` (Member) of `/ally` (Ally). De bot geeft de rol en haalt Visitor weg. `/deny` haalt een aanvraag van de lijst; de aanvrager kan daarna opnieuw zijn naam typen.
+1. Een nieuw lid krijgt de rol Visitor en een willekeurig welkomstbericht in het aparte welkomstkanaal. Gewone berichten in dat kanaal worden direct verwijderd.
+2. In het pending-kanaal kiest het lid **Rift**, **Member** of **Ally** en vult zijn spelnaam precies zoals in het spel in via het privéformulier.
+3. Een moderator bekijkt de wachtlijst met `/pending` en keurt de gekozen rol goed met `/accept`. De bot geeft de rol en haalt Visitor weg. `/deny` haalt een aanvraag van de lijst; de aanvrager kan daarna opnieuw het formulier invullen.
 
 Wie de server verlaat, verdwijnt vanzelf van de wachtlijst. De berichten aan leden en moderators zijn in het Engels.
 
@@ -208,6 +211,20 @@ Wie de server verlaat, verdwijnt vanzelf van de wachtlijst. De berichten aan led
 
 De gegevens komen van de openbare API van [GGE-tracker](https://api.gge-tracker.com/api/v1/docs). Zoeken zonder events is in een paar seconden klaar. Met events kost elke speler één aanvraag per event, dus een grote zoekopdracht kan minuten duren. De bot onthoudt elke opgezochte score 72 uur, dus dezelfde zoekopdracht is de tweede keer veel sneller. Na 1500 nieuwe aanvragen of 13 minuten stopt hij en meldt hij dat; start dezelfde zoekopdracht dan opnieuw om verder te gaan.
 
+## Scorebord-pagina
+
+Naast de buitcheck is er een webpagina met de buit en eventscores van alle leden: https://claude.ai/artifact/VJpvSw7Y1cjrgNjvwaRYBh. Iedereen in Discord krijgt de link met `/scoreboard`. Daarop staan per lid de buit van deze week en de laatste vier weken, en de laatste vier runs van Nomad, Samurai, Bloodcrow, War Realms en Berimond Kingdom. Je kunt zoeken, sorteren en alleen wie onder het minimum zit tonen. Bij runs van voordat iemand lid werd, staat een streepje.
+
+**Minimums.** Iedereen kan op de pagina een ander minimum proberen; dat verandert alleen zijn eigen weergave. Officieren met bewerkrechten op de pagina zien ook **Save for everyone**: dan publiceert de pagina zichzelf opnieuw met dat minimum, en ziet iedereen het. Bewerkrechten geef je in het **Share**-menu van de pagina door iemand per e-mail uit te nodigen als editor. Een minimum dat niemand op de pagina opsloeg, komt van de bot: voor buit `RESOURCE_CHECK_LOOT_MINIMUM`, voor events de minimums die het vroegere `/event all` in de database bewaarde.
+
+De scores verversen niet vanzelf: de bot kan de pagina niet publiceren en de pagina kan GGE-tracker niet zelf opvragen. Verversen gaat zo:
+
+1. Laat Claude de live pagina lezen en opslaan, zodat de minimums die officieren opsloegen behouden blijven.
+2. Draai in de map van de bot `python scoreboard/build.py --live <opgeslagen pagina>`. Dat haalt alle leden op bij GGE-tracker (twee à drie minuten) en maakt `scoreboard/out/nobles-alliance.html`. Met `--cached` maakt hij de pagina opnieuw uit de vorige ophaling, zonder aanvragen.
+3. Claude publiceert dat bestand naar de link hierboven, met de capability `artifact` (die laat de pagina zichzelf opslaan). De link blijft dan hetzelfde.
+
+Vraag je Claude gewoon om "het scorebord te verversen", dan doet hij deze drie stappen. Het script vergelijkt de eventscores met de alliantiestatistieken die de bot zelf gebruikt en meldt het als er een verschil is. De opmaak van de pagina staat in `scoreboard/template.html`. De map `scoreboard/out/` staat in `.gitignore`.
+
 ## Commando's
 
 | Commando | Voor wie | Wat het doet |
@@ -216,10 +233,11 @@ De gegevens komen van de openbare API van [GGE-tracker](https://api.gge-tracker.
 | `/add-language code name flag` | Beheerders | Voegt een taal toe, bijvoorbeeld `es` `Spanish` `🇪🇸` |
 | `/log niveau` | Beheerders | `alles`, `belangrijk` (bewerkingen, verwijderingen, rollen) of `uit` |
 | `/pending` | Manage Roles | Toont wie op goedkeuring wacht |
-| `/accept member` | Manage Roles | Keurt een Member-aanvraag goed en geeft de rol |
+| `/accept member` | Manage Roles | Keurt een Rift-, Member- of Ally-aanvraag goed en geeft de gekozen rol |
 | `/ally member` | Manage Roles | Keurt een Ally-aanvraag goed en geeft de rol |
 | `/deny member` | Manage Roles | Haalt een aanvraag van de wachtlijst |
 | `/recruit` | Manage Roles | Zet de knop van de recruit search in het kanaal |
+| `/scoreboard` | Iedereen | Geeft de link naar de scorebord-pagina (alleen voor jou zichtbaar). Zie [Scorebord-pagina](#scorebord-pagina) |
 | `/postevent` | Manage Roles | Opent een menu (alleen voor jou): kies een event en een of meer runs (de laatste, die ervoor, enzovoort; GGE-tracker bewaart ongeveer vier weken). De uitslag komt voor iedereen in het kanaal van dat event, niet in het buitkanaal. Gebruik je het in een eventkanaal, dan staan alleen de events van dat kanaal in het menu |
 
 ## Het log
@@ -252,7 +270,7 @@ Fouten van de vertaal-API (bijvoorbeeld geen tegoed) en van GGE-tracker komen ni
 | Onder een bericht staat "niet vertaald" | De spamrem of het dagbudget is geraakt, of het bericht is te lang. Zie het logkanaal en de instellingen onder Beveiliging |
 | De bot reageert nergens op | Controleer of **Message Content Intent** aan staat en of het token klopt |
 | De bot stopt meteen met `PrivilegedIntentsRequired` | Zet **Server Members Intent** aan in de Developer Portal (stap 1) |
-| `/accept` zegt "Could not update that member" | Sleep de rol van de bot boven Visitor, Member en Ally |
+| `/accept` zegt "Could not update that member" | Sleep de rol van de bot boven Visitor, Rift, Member en Ally |
 | Recruit search zegt "Recruit search failed" | GGE-tracker is niet bereikbaar of `GGE_SERVER` klopt niet. De melding noemt de oorzaak |
 | `/setup` verschijnt niet | Wacht een paar minuten en herstart Discord. Nieuwe commando's hebben soms even nodig |
 | De vlagknop geeft geen rol | Sleep de rol van de bot boven de taalrollen |

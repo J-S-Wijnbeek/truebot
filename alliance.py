@@ -64,6 +64,7 @@ class Settings:
     loot_minimum: int = 8_000_000
     inactivity_hours: float = 3   # zo lang geen nieuwe scores = het event is voorbij
     poll_minutes: float = 10
+    scoreboard_url: str = "https://claude.ai/artifact/VJpvSw7Y1cjrgNjvwaRYBh"  # de scorebord-pagina (/scoreboard)
     events: list[EventChannel] = field(default_factory=lambda: [
         EventChannel("nomad", "Nomad", EVENTS["nomad"]["table"], 1560019252323549214),
         EventChannel("samurai", "Samurai", EVENTS["samurai"]["table"], 1560020202173898762),
@@ -90,6 +91,7 @@ class Settings:
         settings.loot_minimum = int(env("RESOURCE_CHECK_LOOT_MINIMUM", settings.loot_minimum))
         settings.inactivity_hours = float(env("GGE_EVENT_END_INACTIVITY_HOURS", settings.inactivity_hours))
         settings.poll_minutes = float(env("GGE_EVENT_POLL_INTERVAL_MINUTES", settings.poll_minutes))
+        settings.scoreboard_url = env("SCOREBOARD_URL", settings.scoreboard_url)
         for event in settings.events:
             name = event.key.split("-")[0].upper()  # beide Berimond-events delen één kanaal
             event.channel_id = int(env(f"RESOURCE_CHECK_{name}_CHANNEL_ID", event.channel_id))
