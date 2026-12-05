@@ -1,0 +1,9 @@
+# Nooit in een image of naar de builder van Fly: sleutels, lokale databases, logs en de omgeving.
+.env
+*.db
+*.log
+*.log.*
+.venv/
+__pycache__/
+.git/
+scoreboard/out/

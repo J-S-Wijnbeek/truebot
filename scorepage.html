@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>__TITLE__</title>
+<style>
+/* Het scorebord van een alliantie, gemaakt door alliancebot.py (scorepage.py vult de gegevens in).
+   Zelfde opzet als scoreboard/template.html van NOBLES: per competitie een bord met het minimum,
+   bovenaan per bord één vakje per lid. Alles staat in de pagina zelf; niets wordt van buiten geladen. */
+:root{color-scheme:dark;--bg:#1a0f1f;--panel:#23152a;--line:#3a2840;--ink:#fbf7fc;--mute:#bcaec7;--rose:#ff8fa3;--dusk:#9a86b3;--dim:#4d3a57;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 var(--sans);margin:0;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.band+.band{padding-top:0}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font:300 clamp(32px,4.6vw,52px)/1.05 var(--sans);letter-spacing:-.02em;margin:0 0 14px}
+h2{font:500 22px/1.2 var(--sans);margin:0 0 6px}
+.lede{color:var(--mute);margin:0;max-width:66ch}
+.sub{color:var(--mute);margin:0 0 14px;max-width:80ch}
+.glance{margin-top:28px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px clamp(16px,3vw,28px) 10px}
+.grow{display:grid;grid-template-columns:minmax(9em,12em) minmax(0,1fr) minmax(11em,17em);gap:6px 20px;align-items:center;padding:12px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+.grow:first-of-type{border-top:0}
+.grow:hover .gl b,.grow:focus-visible .gl b{color:var(--rose)}
+.grow:focus-visible{outline:2px solid var(--rose);outline-offset:4px;border-radius:6px}
+.gl b{display:block;font-weight:600}
+.gl span,.gt{color:var(--mute);font-size:14px}
+.gt em{font-style:normal;color:var(--rose)}
+.sqs{display:flex;flex-wrap:wrap;gap:3px}
+.sq{width:11px;height:11px;border-radius:2px;background:var(--rose)}
+.sq.low{background:var(--dusk)}
+.sq.zero{background:var(--dim)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 18px}
+.tab{font:600 15px/1 var(--sans);padding:13px 18px;min-height:44px;border-radius:999px;border:1px solid var(--line);color:var(--ink);text-decoration:none;white-space:nowrap}
+.tab:hover{border-color:var(--rose)}
+.tab[aria-selected="true"]{background:var(--rose);border-color:var(--rose);color:#1a0f1f}
+.tab:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.minbox{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;margin:0 0 16px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+.minbox label{font-weight:600}
+#min{font:16px var(--sans);padding:10px 12px;min-height:44px;width:9em;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+#min:focus{outline:2px solid var(--rose);outline-offset:1px}
+#min[aria-invalid="true"]{border-color:var(--rose)}
+.btn{font:600 15px/1 var(--sans);padding:13px 16px;min-height:44px;border-radius:10px;border:1px solid var(--rose);background:var(--rose);color:#1a0f1f;cursor:pointer;white-space:nowrap}
+.btn.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
+.btn:hover{filter:brightness(1.07)}
+.btn.ghost:hover{border-color:var(--rose);filter:none}
+.btn:active{transform:translateY(1px)}
+.btn:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.minnote{flex-basis:100%;margin:0;color:var(--mute);font-size:14px}
+.minnote.changed{color:var(--rose)}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:12px 22px;margin:0 0 10px}
+input[type=search]{font:16px var(--sans);padding:10px 14px;min-height:44px;width:min(100%,280px);border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+input[type=search]:focus{outline:2px solid var(--rose);outline-offset:1px}
+.check{display:flex;align-items:center;gap:10px;font-size:15px;cursor:pointer}
+.check input{width:20px;height:20px;accent-color:var(--rose)}
+#count{color:var(--mute);font-size:14px;margin-left:auto}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th{font-weight:600;font-size:14px;text-align:right;padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:bottom;white-space:nowrap}
+th button{all:unset;cursor:pointer;display:block;text-align:inherit}
+th button:focus-visible{outline:2px solid var(--rose);outline-offset:2px}
+th span{display:block;font-weight:400;color:var(--mute)}
+th[aria-sort=descending] button>b::after{content:" ↓";color:var(--rose)}
+th[aria-sort=ascending] button>b::after{content:" ↑";color:var(--rose)}
+td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:var(--panel);z-index:1}
+td.none{color:var(--mute);text-align:center}
+.top{color:var(--rose);font-weight:600}
+.low{color:var(--dusk)}
+.empty{padding:28px 16px;color:var(--mute);text-align:center}
+.key{display:flex;flex-wrap:wrap;gap:6px 20px;color:var(--mute);font-size:14px;margin:12px 0 0}
+.key b{font-weight:600}
+footer{color:var(--mute);font-size:14px}
+a{color:var(--rose)}
+@media(max-width:760px){.grow{grid-template-columns:minmax(0,1fr);gap:8px}#count{margin-left:0;width:100%}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:8px 6px}th{font-size:13px}.tab{padding:12px 14px}#min{flex:1 1 8em}}
+</style>
+</head>
+<body>
+<header class="band">
+  <div class="wrap">
+    <h1 id="title"></h1>
+    <p class="lede">Weekly loot and event results for every member on <span id="server"></span>, <span id="members"></span>. Data from GGE-tracker, <span id="updated"></span>.</p>
+    <div class="glance">
+      <h2>Newest week and runs at a glance</h2>
+      <p class="sub">One square per member. Rose reached the minimum (or played, where there is none), lilac scored below it, dark scored 0. Pick a row to see the full board.</p>
+      <div id="glance"></div>
+    </div>
+  </div>
+</header>
+
+<section class="band">
+  <div class="wrap">
+    <nav class="tabs" role="tablist" aria-label="Boards" id="tabs"></nav>
+    <form class="minbox" id="minform" autocomplete="off">
+      <label for="min">Minimum for <span id="minlabel">Loot</span></label>
+      <input id="min" type="text" inputmode="decimal" placeholder="none" spellcheck="false">
+      <button type="submit" class="btn">Try it</button>
+      <button type="button" class="btn ghost" id="reset" hidden>Back to the alliance minimum</button>
+      <p class="minnote" id="minnote" aria-live="polite"></p>
+    </form>
+    <div class="tools">
+      <input type="search" id="q" placeholder="Find a player" aria-label="Find a player" autocomplete="off">
+      <label class="check"><input type="checkbox" id="below"> Only players below the minimum</label>
+      <span id="count"></span>
+    </div>
+    <p class="sub" id="note"></p>
+    <div class="scroll"><table id="board"></table></div>
+    <p class="key"><span><b class="top">Rose</b> = highest in the column</span><span><b class="low">Lilac</b> = below the minimum, or 0</span><span><b>–</b> = not in <span id="ally"></span> yet</span><span>Click a column heading to sort</span></p>
+  </div>
+</section>
+
+<footer class="band"><div class="wrap">Scores from <a href="https://gge-tracker.com" rel="noreferrer">gge-tracker.com</a>. Officers set the alliance minimums in Discord with /minimum; anyone can try another amount here, which only changes their own view. The loot weeks are the bot's weekly loot checks. Members who joined recently show a dash for weeks and runs before they joined.</div></footer>
+
+<script>
+{
+const D = /*DATA*/null;
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = v => {
+  if (v == null) return "–";
+  const a = Math.abs(v);
+  if (a >= 1e9) return parseFloat((v / 1e9).toFixed(2)) + "B";
+  if (a >= 1e6) return parseFloat((v / 1e6).toFixed(1)) + "M";
+  if (a >= 1e4) return Math.round(v / 1e3) + "k";
+  if (a >= 1e3) return (v / 1e3).toFixed(1) + "k";
+  return String(v);
+};
+// "150k", "25M", "8,5M", "8.000.000" or "20,000,000" -> a number; empty or 0 -> no minimum; anything else -> NaN
+const parseAmount = text => {
+  let s = String(text).trim().toLowerCase().replace(/[\s_']/g, "");
+  if (!s) return null;
+  s = s.replace(/[.,](?=\d{3}(?:[.,]|[kmb]?$))/g, "").replace(",", ".");
+  const m = s.match(/^(\d+(?:\.\d+)?)([kmb]?)$/);
+  if (!m) return NaN;
+  const v = Math.round(parseFloat(m[1]) * { "": 1, k: 1e3, m: 1e6, b: 1e9 }[m[2]]);
+  return v > 0 ? v : null;
+};
+const asInput = v => v == null ? "" : v >= 1e6 && v % 1e5 === 0 ? parseFloat((v / 1e6).toFixed(1)) + "M"
+  : v >= 1e3 && v % 1e3 === 0 ? v / 1e3 + "k" : String(v);
+
+document.getElementById("title").textContent = D.alliance + " alliance scores";
+document.getElementById("ally").textContent = D.alliance;
+document.getElementById("server").textContent = D.server;
+document.getElementById("members").textContent = D.members + " members";
+document.getElementById("updated").textContent = D.updated;
+
+const TABS = [{ key: "loot", label: "Loot" }, ...D.events.map(e => ({ key: e.key, label: e.label }))];
+const labelOf = key => TABS.find(t => t.key === key).label;
+
+// BASE is the alliance minimum (set in Discord); mins is what this viewer sees now, including amounts they try.
+const BASE = Object.fromEntries(TABS.map(t => [t.key, (D.mins || {})[t.key] || null]));
+const mins = { ...BASE };
+const isLowFor = min => v => min ? v < min : v === 0;
+
+// One board per tab, built with the minimum that is in force for it now.
+function board(key) {
+  const min = mins[key];
+  const isLow = isLowFor(min);
+  let b;
+  if (key === "loot") {
+    const L = D.loot, n = L.weeks.length;
+    b = {
+      note: (n ? "The weekly columns are the bot's weekly loot checks, newest first. "
+               : "The weekly columns fill up week by week as the bot does its weekly loot check. ") +
+        `"This week" is the loot so far. ` +
+        (min ? `Lilac is below ${fmt(min)}.` : `No minimum is set, so lilac only marks a 0.`) +
+        ` Best week ever is GGE's "loot all time": the record for a single week.`,
+      heads: [["Player", ""], ["This week", "so far"], ...L.weeks.map((w, i) => [w, i ? "" : "newest"]),
+        ["Average", n ? "these weeks" : "no weeks yet"], ["Best week", "ever"], min ? ["Weeks below", fmt(min)] : ["Weeks at 0", ""]],
+      firstScore: n ? 2 : 1, lastScore: 1 + n,
+      rows: L.players.map(p => {
+        const low = p.weeks.map(c => !!c && isLow(c[0]));
+        const below = low.filter(Boolean).length;
+        return {
+          name: p.name, below,
+          vals: [p.name, p.now, ...p.weeks.map(c => c ? c[0] : null), p.avg, p.best, below],
+          cls: ["", "", ...p.weeks.map((c, i) => !c ? "none" : low[i] ? "low" : ""), p.avg != null && isLow(p.avg) ? "low" : "", "", ""],
+        };
+      }),
+    };
+  } else {
+    const ev = D.events.find(e => e.key === key);
+    b = {
+      note: `Final score in the last ${ev.runs.length} finished ${ev.label} runs, newest first. ` +
+        (min ? `Lilac is below ${fmt(min)}.` : `No minimum is set for ${ev.label}, so lilac only marks a 0.`),
+      heads: [["Player", ""], ...ev.runs.map((r, i) => [r, i ? "" : "newest"]), min ? ["Runs below", fmt(min)] : ["Runs at 0", ""]],
+      firstScore: 1, lastScore: ev.runs.length,
+      rows: ev.players.map(p => {
+        const low = p.cells.map(c => !!c && isLow(c[0]));
+        const below = low.filter(Boolean).length;
+        return {
+          name: p.name, below,
+          vals: [p.name, ...p.cells.map(c => c ? c[0] : null), below],
+          cls: ["", ...p.cells.map((c, i) => !c ? "none" : low[i] ? "low" : "")],
+        };
+      }),
+    };
+  }
+  b.tops = b.heads.map((_, i) => i >= b.firstScore && i <= b.lastScore ? Math.max(0, ...b.rows.map(r => r.vals[i] || 0)) : null);
+  return b;
+}
+
+// At a glance: the newest loot check (or this week so far) and the newest run of each event, one square per member.
+function renderGlance() {
+  const loot = D.loot.weeks.length
+    ? { key: "loot", label: "Loot", when: "checked " + D.loot.weeks[0], cells: D.loot.players.map(p => p.weeks[0]) }
+    : { key: "loot", label: "Loot", when: "this week so far", cells: D.loot.players.map(p => [p.now]) };
+  const items = [loot, ...D.events.map(e => ({ key: e.key, label: e.label, when: e.runs[0], cells: e.players.map(p => p.cells[0]) }))];
+  document.getElementById("glance").innerHTML = items.map(g => {
+    const min = mins[g.key];
+    const own = min !== BASE[g.key] ? " <em>(your minimum)</em>" : "";
+    const scores = g.cells.filter(Boolean).map(c => c[0]);
+    const zero = scores.filter(v => v === 0).length;
+    const ok = scores.filter(v => v > 0 && (!min || v >= min)).length;
+    const low = scores.length - ok - zero;
+    const squares = '<i class="sq"></i>'.repeat(ok) + '<i class="sq low"></i>'.repeat(low) + '<i class="sq zero"></i>'.repeat(zero);
+    const text = min ? `${ok} of ${scores.length} reached ${fmt(min)}${own}, ${low} below, ${zero} at 0`
+      : `${ok} of ${scores.length} played${own}, ${zero} at 0`;
+    return `<a class="grow" href="#${g.key}"><span class="gl"><b>${esc(g.label)}</b><span>${esc(g.when)}</span></span>` +
+      `<span class="sqs" aria-hidden="true">${squares}</span><span class="gt">${text}</span></a>`;
+  }).join("");
+}
+
+const state = { tab: "loot", q: "", below: false, sort: {} };
+const tabsEl = document.getElementById("tabs");
+const minInput = document.getElementById("min");
+const minNote = document.getElementById("minnote");
+const resetBtn = document.getElementById("reset");
+tabsEl.innerHTML = TABS.map(t => `<a class="tab" role="tab" href="#${t.key}" data-key="${t.key}">${esc(t.label)}</a>`).join("");
+
+function showMinimum() {
+  const key = state.tab, min = mins[key], base = BASE[key], label = labelOf(key);
+  document.getElementById("minlabel").textContent = label;
+  if (document.activeElement !== minInput) minInput.value = asInput(min);
+  minInput.removeAttribute("aria-invalid");
+  const changed = min !== base;
+  resetBtn.hidden = !changed;
+  minNote.classList.toggle("changed", changed);
+  minNote.textContent = changed
+    ? `You're trying ${min ? fmt(min) : "no minimum"}; the alliance minimum is ${base ? fmt(base) : "none"}. Only your view changes.`
+    : (base ? `${fmt(base)} is the alliance minimum.` : `No minimum is set for ${label}.`) +
+      " Type another amount, such as 150k or 25M, and press Try it to see who would be below it." +
+      " Officers set the alliance minimum in Discord with /minimum.";
+}
+
+function render() {
+  const b = board(state.tab);
+  const sort = state.sort[state.tab] || { col: b.firstScore, dir: -1 };  // newest week or run, highest first
+  for (const a of tabsEl.children) a.setAttribute("aria-selected", String(a.dataset.key === state.tab));
+  showMinimum();
+  document.getElementById("note").textContent = b.note;
+  const q = state.q.trim().toLowerCase();
+  const rows = b.rows.filter(r => (!q || r.name.toLowerCase().includes(q)) && (!state.below || r.below > 0));
+  rows.sort((x, y) => {
+    const a = x.vals[sort.col], c = y.vals[sort.col];
+    if (sort.col === 0) return sort.dir * String(a).localeCompare(String(c), undefined, { sensitivity: "base" });
+    const d = (a == null ? -1 : a) - (c == null ? -1 : c);
+    return d ? sort.dir * d : String(x.name).localeCompare(String(y.name));
+  });
+  const head = "<thead><tr>" + b.heads.map(([label, sub], i) =>
+    `<th${i === sort.col ? ` aria-sort="${sort.dir < 0 ? "descending" : "ascending"}"` : ""}>` +
+    `<button type="button" data-col="${i}"><b>${esc(label)}</b>${sub ? `<span>${esc(sub)}</span>` : ""}</button></th>`).join("") + "</tr></thead>";
+  const body = rows.length ? rows.map(r => "<tr>" + r.vals.map((v, i) => {
+    if (i === 0) return `<td>${esc(v)}</td>`;
+    const cls = b.tops[i] && v === b.tops[i] ? "top" : (r.cls[i] || "");
+    return `<td class="${cls}">${i === r.vals.length - 1 ? String(v) : fmt(v)}</td>`;
+  }).join("") + "</tr>").join("")
+    : `<tr><td class="empty" colspan="${b.heads.length}">No players match.</td></tr>`;
+  document.getElementById("board").innerHTML = head + "<tbody>" + body + "</tbody>";
+  document.getElementById("count").textContent = `Showing ${rows.length} of ${b.rows.length} members`;
+}
+
+function setMinimum(value) {
+  mins[state.tab] = value;
+  minInput.value = asInput(value);
+  render();
+  renderGlance();
+}
+document.getElementById("minform").addEventListener("submit", e => {
+  e.preventDefault();
+  const value = parseAmount(minInput.value);
+  if (Number.isNaN(value)) {
+    minInput.setAttribute("aria-invalid", "true");
+    minNote.classList.add("changed");
+    minNote.textContent = "Type an amount such as 150k, 25M or 8000000, or leave it empty for no minimum.";
+    return;
+  }
+  setMinimum(value);
+});
+resetBtn.addEventListener("click", () => setMinimum(BASE[state.tab]));
+document.getElementById("board").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-col]");
+  if (!btn) return;
+  const col = Number(btn.dataset.col);
+  const current = state.sort[state.tab] || { col: -1, dir: -1 };
+  state.sort[state.tab] = { col, dir: current.col === col ? -current.dir : (col === 0 ? 1 : -1) };
+  render();
+});
+document.getElementById("q").addEventListener("input", e => { state.q = e.target.value; render(); });
+document.getElementById("below").addEventListener("change", e => { state.below = e.target.checked; render(); });
+function route() {
+  const key = location.hash.slice(1);
+  state.tab = TABS.some(t => t.key === key) ? key : "loot";
+  render();
+}
+window.addEventListener("hashchange", () => {
+  route();
+  if (TABS.some(t => t.key === location.hash.slice(1))) tabsEl.scrollIntoView({ block: "start", behavior: "smooth" });
+});
+renderGlance();
+route();
+}
+</script>
+</body>
+</html>
