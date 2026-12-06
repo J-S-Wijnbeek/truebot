@@ -205,8 +205,14 @@ def page_minimums(live: Path | None) -> dict:
         if not match:
             raise RuntimeError(f"No saved minimums found in {live}")
         for key, item in json.loads(match.group(1)).items():
-            if key in found and isinstance(item, dict) and item.get("source") == "page":
+            if key not in found or not isinstance(item, dict):
+                continue
+            if item.get("source") == "page":
                 found[key] = {"value": item.get("value"), "source": "page", "at": item.get("at")}
+            elif found[key]["value"] is None and item.get("value"):
+                # Zonder database van de bot (bijvoorbeeld bij het nachtelijke verversen in de cloud) blijft
+                # het minimum van de bot staan zoals het op de live pagina stond.
+                found[key] = {"value": item.get("value"), "source": "bot", "at": item.get("at")}
     return found
 
 
