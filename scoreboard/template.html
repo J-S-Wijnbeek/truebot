@@ -78,23 +78,46 @@ footer{color:var(--mute);font-size:14px}
 a{color:var(--rose)}
 @media(max-width:760px){.grow{grid-template-columns:minmax(0,1fr);gap:8px}#count{margin-left:0;width:100%}}
 @media(max-width:600px){table{font-size:13px}th,td{padding:8px 6px}th{font-size:13px}.tab{padding:12px 14px}#min{flex:1 1 8em}}
+/* Navigation bar: every board is its own page (#overview, #loot, #nomad, ...); the Discord buttons link straight to one. */
+.topnav{position:sticky;top:0;z-index:5;background:rgba(26,15,31,.94);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.navin{max-width:1240px;margin:0 auto;display:flex;align-items:center;gap:20px;min-height:64px}
+.brand{font:500 20px/1 "Inter Tight",Inter,sans-serif;letter-spacing:.04em;color:var(--ink);text-decoration:none;white-space:nowrap}
+.brand:focus-visible{outline:2px solid var(--rose);outline-offset:4px;border-radius:4px}
+.links{display:flex;gap:4px;margin-left:auto;overflow-x:auto;scrollbar-width:none}
+.links::-webkit-scrollbar{display:none}
+.navlink{flex:0 0 auto;display:flex;align-items:center;min-height:40px;padding:0 14px;border-radius:999px;font:600 14px/1 Inter,sans-serif;color:var(--mute);text-decoration:none;white-space:nowrap}
+.navlink:hover{color:var(--ink);background:var(--panel)}
+.navlink[aria-current="page"]{background:var(--rose);color:#1a0f1f}
+.navlink:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.page[hidden]{display:none}
+.page.band{padding-top:clamp(28px,4vw,56px)}
+.boardlede{margin:0 0 22px}
+@media(max-width:760px){.navin{flex-wrap:wrap;gap:4px;padding:12px 0 8px;min-height:0}.links{margin-left:0;width:100%;padding-bottom:2px}}
 </style>
 
-<header class="band">
+<nav class="topnav" aria-label="Scoreboard pages">
+  <div class="navin">
+    <a class="brand" href="#overview">NOBLES</a>
+    <div class="links" id="tabs"></div>
+  </div>
+</nav>
+
+<section class="page band" id="page-overview">
   <div class="wrap">
     <h1>NOBLES alliance scores</h1>
     <p class="lede">Weekly loot and event results for every member on <span id="server">E4K_WORLD2</span>, <span id="members"></span>. Data from GGE-tracker, <span id="updated"></span>.</p>
     <div class="glance">
       <h2>Newest week and runs at a glance</h2>
-      <p class="sub">One square per member. Rose reached the minimum (or played, where there is none), lilac scored below it, dark scored 0. Pick a row to see the full board.</p>
+      <p class="sub">One square per member. Rose reached the minimum (or played, where there is none), lilac scored below it, dark scored 0. Pick a row to open its page.</p>
       <div id="glance"></div>
     </div>
   </div>
-</header>
+</section>
 
-<section class="band">
+<section class="page band" id="page-board" hidden>
   <div class="wrap">
-    <nav class="tabs" role="tablist" aria-label="Boards" id="tabs"></nav>
+    <h1 id="boardtitle">Loot</h1>
+    <p class="lede boardlede" id="boardlede"></p>
     <form class="minbox" id="minform" autocomplete="off">
       <label for="min">Minimum for <span id="minlabel">Loot</span></label>
       <input id="min" type="text" inputmode="decimal" placeholder="none" spellcheck="false">
@@ -235,7 +258,11 @@ const minNote = document.getElementById("minnote");
 const resetBtn = document.getElementById("reset");
 const saveBtn = document.getElementById("save");
 let art = null;  // the page's own publish capability; only there for people who may save
-tabsEl.innerHTML = TABS.map(t => `<a class="tab" role="tab" href="#${t.key}" data-key="${t.key}">${esc(t.label)}</a>`).join("");
+// Navigation bar: Overview plus one page per board.
+tabsEl.innerHTML = [{ key: "overview", label: "Overview" }, ...TABS]
+  .map(t => `<a class="navlink" href="#${t.key}" data-key="${t.key}">${esc(t.label)}</a>`).join("");
+document.getElementById("boardlede").textContent =
+  `${D.members} members on ${D.server}. Data from GGE-tracker, ${D.updated}.`;
 
 function showMinimum() {
   const key = state.tab, min = mins[key], base = BASE[key], label = labelOf(key), saved = SAVED[key];
@@ -258,7 +285,6 @@ function showMinimum() {
 function render() {
   const b = board(state.tab);
   const sort = state.sort[state.tab] || { col: b.firstScore, dir: -1 };  // newest week or run, highest first
-  for (const a of tabsEl.children) a.setAttribute("aria-selected", String(a.dataset.key === state.tab));
   showMinimum();
   document.getElementById("note").textContent = b.note;
   const q = state.q.trim().toLowerCase();
@@ -376,14 +402,25 @@ document.getElementById("board").addEventListener("click", e => {
 });
 document.getElementById("q").addEventListener("input", e => { state.q = e.target.value; render(); });
 document.getElementById("below").addEventListener("change", e => { state.below = e.target.checked; render(); });
+// One page at a time: #loot, #nomad, ... show that board; anything else shows the overview.
 function route() {
   const key = location.hash.slice(1);
-  state.tab = TABS.some(t => t.key === key) ? key : "loot";
-  render();
+  const board = TABS.some(t => t.key === key) ? key : null;
+  document.getElementById("page-overview").hidden = Boolean(board);
+  document.getElementById("page-board").hidden = !board;
+  for (const a of tabsEl.children) {
+    if (a.dataset.key === (board || "overview")) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  if (board) {
+    state.tab = board;
+    document.getElementById("boardtitle").textContent = labelOf(board);
+    render();
+  }
 }
 window.addEventListener("hashchange", () => {
   route();
-  if (TABS.some(t => t.key === location.hash.slice(1))) tabsEl.scrollIntoView({ block: "start", behavior: "smooth" });
+  window.scrollTo(0, 0);
 });
 renderGlance();
 route();
