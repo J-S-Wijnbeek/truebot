@@ -105,7 +105,7 @@ a{color:var(--rose)}
 <section class="page band" id="page-overview">
   <div class="wrap">
     <h1>NOBLES alliance scores</h1>
-    <p class="lede">Weekly loot and event results for every member on <span id="server">E4K_WORLD2</span>, <span id="members"></span>. Data from GGE-tracker, <span id="updated"></span>.</p>
+    <p class="lede">Weekly loot and event results for every member on <span id="server">E4K_WORLD2</span>, <span id="members"></span>. Updated <span id="updated"></span>.</p>
     <div class="glance">
       <h2>Newest week and runs at a glance</h2>
       <p class="sub">One square per member. Rose reached the minimum (or played, where there is none), lilac scored below it, dark scored 0. Pick a row to open its page.</p>
@@ -137,7 +137,7 @@ a{color:var(--rose)}
   </div>
 </section>
 
-<footer class="band"><div class="wrap">Scores from <a href="https://gge-tracker.com">gge-tracker.com</a>. Officers with edit access to this page can save minimums for everyone; anyone else can try other amounts, which only changes their own view. Minimums nobody saved here come from the alliance bot. Members who joined recently show a dash for runs before they joined.</div></footer>
+<footer class="band"><div class="wrap">Officers with edit access to this page can save minimums for everyone; anyone else can try other amounts, which only changes their own view. Minimums nobody saved here come from the alliance bot. Members who joined recently show a dash for runs before they joined.</div></footer>
 
 <script type="application/json" id="mins">__MINS__</script>
 <script type="application/json" id="self">"__SELF__"</script>
@@ -262,7 +262,7 @@ let art = null;  // the page's own publish capability; only there for people who
 tabsEl.innerHTML = [{ key: "overview", label: "Overview" }, ...TABS]
   .map(t => `<a class="navlink" href="#${t.key}" data-key="${t.key}">${esc(t.label)}</a>`).join("");
 document.getElementById("boardlede").textContent =
-  `${D.members} members on ${D.server}. Data from GGE-tracker, ${D.updated}.`;
+  `${D.members} members on ${D.server}. Updated ${D.updated}.`;
 
 function showMinimum() {
   const key = state.tab, min = mins[key], base = BASE[key], label = labelOf(key), saved = SAVED[key];
